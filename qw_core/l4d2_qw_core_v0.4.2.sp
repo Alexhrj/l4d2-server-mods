@@ -1,0 +1,1435 @@
+#pragma semicolon 1
+#pragma newdecls required
+
+#include <sourcemod>
+#include <sdktools>
+
+#define BJ_OFFSET 28800
+#define ITEM_COUNT 12
+#define SUPPORT_MAX 3
+#define SUPPORT_WAIT 60.0
+#define TEMP_CAP 20
+#define TEMP_SEC 600
+
+public Plugin myinfo =
+{
+    name = "[L4D2] QW 核心(存档、仓库、WT)",
+    author = "Custom",
+    description = "SteamID 存档、计时、WT、仓库、临时仓库、弹药支援",
+    version = "0.4.2",
+    url = ""
+};
+
+char g_ItemKey[ITEM_COUNT][24] = {
+    "pipe_bomb", "molotov", "vomitjar", "first_aid_kit", "pain_pills", "adrenaline",
+    "gascan", "propanetank", "oxygentank", "fireworkcrate", "gnome", "cola_bottles"
+};
+char g_ItemName[ITEM_COUNT][24] = {
+    "土制炸弹", "燃烧瓶", "胆汁罐", "医疗包", "止痛药", "肾上腺素",
+    "汽油桶", "煤气罐", "氧气瓶", "烟花盒", "侏儒", "可乐"
+};
+int g_ItemCat[ITEM_COUNT] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1 };
+int g_ItemSub[ITEM_COUNT] = { 0, 0, 0, 1, 1, 1, 2, 2, 2, 2, 3, 4 };
+int g_ItemCap[ITEM_COUNT] = { 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 1, 2 };
+int g_ItemSlot[ITEM_COUNT] = { 2, 2, 2, 3, 4, 4, 5, 5, 5, 5, 5, 5 };
+char g_CatName[2][16] = { "常用物品", "特殊物品" };
+char g_SubName[5][16] = { "投掷物", "医疗物", "爆炸物", "功能性", "一次性" };
+int g_SubCat[5] = { 0, 0, 0, 1, 1 };
+
+Database g_DB = null;
+ConVar g_cvIdle;
+ConVar g_cvReward;
+
+bool g_bLoaded[MAXPLAYERS + 1];
+bool g_bLoading[MAXPLAYERS + 1];
+bool g_bBadId[MAXPLAYERS + 1];
+bool g_bDebug[MAXPLAYERS + 1];
+char g_sSteam[MAXPLAYERS + 1][24];
+
+int g_iPoints[MAXPLAYERS + 1];
+int g_iLevel[MAXPLAYERS + 1];
+int g_iPlayTotal[MAXPLAYERS + 1];
+int g_iPlayProgress[MAXPLAYERS + 1];
+int g_iDay[MAXPLAYERS + 1];
+int g_iOnlineToday[MAXPLAYERS + 1];
+int g_iCause[MAXPLAYERS + 1];
+
+float g_fLastAct[MAXPLAYERS + 1];
+float g_fLastAng[MAXPLAYERS + 1][3];
+float g_fPos[MAXPLAYERS + 1][3];
+int g_iLastButtons[MAXPLAYERS + 1];
+int g_iPosTick[MAXPLAYERS + 1];
+
+int g_Inv[MAXPLAYERS + 1][ITEM_COUNT];
+int g_iMenuCat[MAXPLAYERS + 1];
+int g_iMenuSub[MAXPLAYERS + 1];
+int g_iTempSel[MAXPLAYERS + 1];
+int g_iFreeKind[MAXPLAYERS + 1];
+int g_iCrowbarRef[MAXPLAYERS + 1];
+float g_fPromptUntil[MAXPLAYERS + 1];
+int g_iGiftIdx[MAXPLAYERS + 1];
+float g_fGiftUntil[MAXPLAYERS + 1];
+ArrayList g_TmpIdx[MAXPLAYERS + 1];
+ArrayList g_TmpExp[MAXPLAYERS + 1];
+
+float g_fZeroSince[MAXPLAYERS + 1];
+int g_iSupportUsed[MAXPLAYERS + 1];
+
+bool g_bMapChanging = false;
+float g_fResumeAt = 0.0;
+
+public void OnPluginStart()
+{
+    LoadTranslations("common.phrases");
+
+    g_cvIdle = CreateConVar("qw_idle_limit", "60.0", "无操作多少秒后不再计入有效游玩", _, true, 5.0);
+    g_cvReward = CreateConVar("qw_play_reward_sec", "600", "每累计多少秒有效游玩触发一次福利", _, true, 10.0);
+    AutoExecConfig(true, "l4d2_qw_core");
+
+    Database.Connect(OnDbConnect, "storage-local");
+    CreateTimer(1.0, Timer_Tick, _, TIMER_REPEAT);
+    CreateTimer(60.0, Timer_Save, _, TIMER_REPEAT);
+
+    RegConsoleCmd("sm_qwme", Cmd_Me, "查看自己的存档与计时");
+    RegConsoleCmd("sm_qw", Cmd_Menu, "打开末世生存站菜单");
+    RegAdminCmd("sm_qwtest", Cmd_Test, ADMFLAG_GENERIC, "检查所有玩家的 SteamID 状态");
+    RegAdminCmd("sm_qwdebug", Cmd_Debug, ADMFLAG_GENERIC, "开关实时调试面板");
+    RegAdminCmd("sm_qwgive", Cmd_GiveItem, ADMFLAG_CHEATS, "!qwgive <目标> <物品> [数量]");
+    RegAdminCmd("sm_qwwt", Cmd_GiveWT, ADMFLAG_CHEATS, "!qwwt <目标> <数量>");
+    RegAdminCmd("sm_qwitems", Cmd_Items, ADMFLAG_GENERIC, "列出仓库物品代号");
+
+    AddCommandListener(Cmd_Say, "say");
+    AddCommandListener(Cmd_Say, "say_team");
+}
+
+public void OnDbConnect(Database db, const char[] error, any data)
+{
+    if (db == null)
+    {
+        LogError("[QW] 数据库连接失败: %s", error);
+        return;
+    }
+    g_DB = db;
+    g_DB.Query(OnGeneric,
+        "CREATE TABLE IF NOT EXISTS qw_players (steamid TEXT PRIMARY KEY, name TEXT, points INTEGER DEFAULT 0, level INTEGER DEFAULT 1, play_total INTEGER DEFAULT 0, play_progress INTEGER DEFAULT 0, day INTEGER DEFAULT 0, online_today INTEGER DEFAULT 0, updated INTEGER DEFAULT 0)");
+    g_DB.Query(OnGeneric,
+        "CREATE TABLE IF NOT EXISTS qw_items (steamid TEXT, item TEXT, qty INTEGER DEFAULT 0, PRIMARY KEY (steamid, item))");
+}
+
+public void OnGeneric(Database db, DBResultSet results, const char[] error, any data)
+{
+    if (error[0] != '\0')
+        LogError("[QW] SQL 错误: %s", error);
+}
+
+int GetBJDay()
+{
+    return (GetTime() + BJ_OFFSET) / 86400;
+}
+
+int FindItem(const char[] key)
+{
+    for (int i = 0; i < ITEM_COUNT; i++)
+    {
+        if (StrEqual(key, g_ItemKey[i], false))
+            return i;
+    }
+    return -1;
+}
+
+bool IsSurvivorAlive(int client)
+{
+    return client > 0 && client <= MaxClients && IsClientInGame(client) && GetClientTeam(client) == 2 && IsPlayerAlive(client);
+}
+
+void CauseName(int cause, char[] buf, int len)
+{
+    switch (cause)
+    {
+        case 1: strcopy(buf, len, "按键变化");
+        case 2: strcopy(buf, len, "鼠标移动");
+        case 3: strcopy(buf, len, "视角变化");
+        case 4: strcopy(buf, len, "位置位移");
+        default: strcopy(buf, len, "无");
+    }
+}
+
+public void OnMapStart()
+{
+    g_bMapChanging = false;
+    g_fResumeAt = GetEngineTime() + 10.0;
+    for (int i = 1; i <= MaxClients; i++)
+    {
+        g_iSupportUsed[i] = 0;
+        g_fZeroSince[i] = 0.0;
+    }
+}
+
+public void OnMapEnd()
+{
+    g_bMapChanging = true;
+    SaveAll();
+}
+
+public void OnClientPutInServer(int client)
+{
+    if (IsFakeClient(client))
+        return;
+    g_fLastAct[client] = GetEngineTime();
+    g_iCause[client] = 0;
+    g_iPosTick[client] = 0;
+}
+
+public void OnClientDisconnect(int client)
+{
+    if (g_bLoaded[client])
+        SaveClient(client);
+
+    delete g_TmpIdx[client];
+    delete g_TmpExp[client];
+    g_fPromptUntil[client] = 0.0;
+    g_iGiftIdx[client] = 0;
+    g_fGiftUntil[client] = 0.0;
+    g_iCrowbarRef[client] = -1;
+
+    g_bLoaded[client] = false;
+    g_bLoading[client] = false;
+    g_bBadId[client] = false;
+    g_bDebug[client] = false;
+    g_sSteam[client][0] = '\0';
+    g_iPoints[client] = 0;
+    g_iLevel[client] = 1;
+    g_iPlayTotal[client] = 0;
+    g_iPlayProgress[client] = 0;
+    g_iDay[client] = 0;
+    g_iOnlineToday[client] = 0;
+    g_fZeroSince[client] = 0.0;
+    g_iSupportUsed[client] = 0;
+    for (int i = 0; i < ITEM_COUNT; i++)
+        g_Inv[client][i] = 0;
+}
+
+void TryLoad(int client)
+{
+    if (g_DB == null || g_bLoading[client])
+        return;
+
+    char id[24];
+    if (!GetClientAuthId(client, AuthId_SteamID64, id, sizeof(id), false))
+        return;
+
+    if (strlen(id) != 17 || strncmp(id, "7656119", 7) != 0)
+    {
+        if (!g_bBadId[client])
+        {
+            g_bBadId[client] = true;
+            LogError("[QW] 玩家 %N 的 SteamID 无效: %s,不会读写存档", client, id);
+        }
+        return;
+    }
+
+    strcopy(g_sSteam[client], sizeof(g_sSteam[]), id);
+    g_bLoading[client] = true;
+
+    char q[256];
+    Format(q, sizeof(q), "SELECT points, level, play_total, play_progress, day, online_today FROM qw_players WHERE steamid = '%s'", id);
+    g_DB.Query(OnLoadDone, q, GetClientUserId(client));
+}
+
+public void OnLoadDone(Database db, DBResultSet results, const char[] error, any userid)
+{
+    int client = GetClientOfUserId(userid);
+    if (client == 0)
+        return;
+
+    g_bLoading[client] = false;
+
+    if (results == null || error[0] != '\0')
+    {
+        LogError("[QW] 读取存档失败: %s", error);
+        return;
+    }
+
+    int today = GetBJDay();
+
+    if (results.FetchRow())
+    {
+        g_iPoints[client] = results.FetchInt(0);
+        g_iLevel[client] = results.FetchInt(1);
+        g_iPlayTotal[client] = results.FetchInt(2);
+        g_iPlayProgress[client] = results.FetchInt(3);
+        g_iDay[client] = results.FetchInt(4);
+        g_iOnlineToday[client] = results.FetchInt(5);
+    }
+    else
+    {
+        char name[MAX_NAME_LENGTH], esc[MAX_NAME_LENGTH * 2 + 1], q[256];
+        GetClientName(client, name, sizeof(name));
+        g_DB.Escape(name, esc, sizeof(esc));
+        Format(q, sizeof(q), "INSERT OR IGNORE INTO qw_players (steamid, name) VALUES ('%s', '%s')", g_sSteam[client], esc);
+        g_DB.Query(OnGeneric, q);
+
+        g_iPoints[client] = 0;
+        g_iLevel[client] = 1;
+        g_iPlayTotal[client] = 0;
+        g_iPlayProgress[client] = 0;
+        g_iDay[client] = today;
+        g_iOnlineToday[client] = 0;
+    }
+
+    if (g_iDay[client] != today)
+    {
+        g_iDay[client] = today;
+        g_iOnlineToday[client] = 0;
+    }
+
+    g_bLoaded[client] = true;
+    g_fLastAct[client] = GetEngineTime();
+    GetClientAbsOrigin(client, g_fPos[client]);
+
+    char q2[256];
+    Format(q2, sizeof(q2), "SELECT item, qty FROM qw_items WHERE steamid = '%s'", g_sSteam[client]);
+    g_DB.Query(OnItemsLoaded, q2, GetClientUserId(client));
+
+    PrintToChat(client, "[QW] 存档已加载,WT: %d,输入 !qw 打开菜单", g_iPoints[client]);
+}
+
+public void OnItemsLoaded(Database db, DBResultSet results, const char[] error, any userid)
+{
+    int client = GetClientOfUserId(userid);
+    if (client == 0)
+        return;
+    if (results == null || error[0] != '\0')
+    {
+        LogError("[QW] 读取仓库失败: %s", error);
+        return;
+    }
+
+    for (int i = 0; i < ITEM_COUNT; i++)
+        g_Inv[client][i] = 0;
+
+    while (results.FetchRow())
+    {
+        char it[24];
+        results.FetchString(0, it, sizeof(it));
+        int idx = FindItem(it);
+        if (idx >= 0)
+            g_Inv[client][idx] = results.FetchInt(1);
+    }
+}
+
+void SaveItem(int client, int idx)
+{
+    if (g_DB == null || !g_bLoaded[client])
+        return;
+    char q[256];
+    Format(q, sizeof(q), "INSERT OR REPLACE INTO qw_items (steamid, item, qty) VALUES ('%s', '%s', %d)",
+        g_sSteam[client], g_ItemKey[idx], g_Inv[client][idx]);
+    g_DB.Query(OnGeneric, q);
+}
+
+void SaveClient(int client)
+{
+    if (g_DB == null || !g_bLoaded[client])
+        return;
+
+    char name[MAX_NAME_LENGTH], esc[MAX_NAME_LENGTH * 2 + 1], q[512];
+    GetClientName(client, name, sizeof(name));
+    g_DB.Escape(name, esc, sizeof(esc));
+    Format(q, sizeof(q),
+        "UPDATE qw_players SET name='%s', points=%d, level=%d, play_total=%d, play_progress=%d, day=%d, online_today=%d, updated=%d WHERE steamid='%s'",
+        esc, g_iPoints[client], g_iLevel[client], g_iPlayTotal[client], g_iPlayProgress[client],
+        g_iDay[client], g_iOnlineToday[client], GetTime(), g_sSteam[client]);
+    g_DB.Query(OnGeneric, q);
+}
+
+void SaveAll()
+{
+    for (int i = 1; i <= MaxClients; i++)
+    {
+        if (IsClientConnected(i) && !IsFakeClient(i) && g_bLoaded[i])
+            SaveClient(i);
+    }
+}
+
+public Action Timer_Save(Handle timer)
+{
+    SaveAll();
+    return Plugin_Continue;
+}
+
+void AddWT(int client, int amount)
+{
+    if (!g_bLoaded[client])
+        return;
+    g_iPoints[client] += amount;
+    if (g_iPoints[client] < 0)
+        g_iPoints[client] = 0;
+}
+
+public Action OnPlayerRunCmd(int client, int &buttons, int &impulse, float vel[3], float angles[3], int &weapon, int &subtype, int &cmdnum, int &tickcount, int &seed, int mouse[2])
+{
+    if (client < 1 || client > MaxClients || IsFakeClient(client))
+        return Plugin_Continue;
+
+    int cause = 0;
+
+    if (buttons != g_iLastButtons[client])
+        cause = 1;
+    else if (mouse[0] > 2 || mouse[0] < -2 || mouse[1] > 2 || mouse[1] < -2)
+        cause = 2;
+    else if (FloatAbs(angles[0] - g_fLastAng[client][0]) > 2.0 || FloatAbs(angles[1] - g_fLastAng[client][1]) > 2.0)
+        cause = 3;
+
+    g_iLastButtons[client] = buttons;
+    g_fLastAng[client][0] = angles[0];
+    g_fLastAng[client][1] = angles[1];
+    g_fLastAng[client][2] = angles[2];
+
+    if (cause != 0)
+    {
+        g_fLastAct[client] = GetEngineTime();
+        g_iCause[client] = cause;
+    }
+
+    return Plugin_Continue;
+}
+
+int GetBlockReason(int client, float now)
+{
+    if (g_bMapChanging || now < g_fResumeAt)
+        return 1;
+    int team = GetClientTeam(client);
+    if (team != 2 && team != 3)
+        return 2;
+    if (!IsPlayerAlive(client))
+        return 3;
+    if (now - g_fLastAct[client] > g_cvIdle.FloatValue)
+        return 4;
+    return 0;
+}
+
+void ReasonName(int reason, char[] buf, int len)
+{
+    switch (reason)
+    {
+        case 0: strcopy(buf, len, "计时中");
+        case 1: strcopy(buf, len, "暂停(换图/加载)");
+        case 2: strcopy(buf, len, "暂停(不在队伍中)");
+        case 3: strcopy(buf, len, "暂停(已死亡)");
+        case 4: strcopy(buf, len, "暂停(无操作)");
+    }
+}
+
+public Action Timer_Tick(Handle timer)
+{
+    int today = GetBJDay();
+    float now = GetEngineTime();
+    int rewardSec = g_cvReward.IntValue;
+
+    for (int i = 1; i <= MaxClients; i++)
+    {
+        if (!IsClientInGame(i) || IsFakeClient(i))
+            continue;
+
+        if (!g_bLoaded[i])
+        {
+            TryLoad(i);
+            continue;
+        }
+
+        if (g_iDay[i] != today)
+        {
+            g_iDay[i] = today;
+            g_iOnlineToday[i] = 0;
+        }
+        g_iOnlineToday[i]++;
+
+        TempExpire(i);
+        RefillAll(i);
+
+        g_iPosTick[i]++;
+        if (g_iPosTick[i] >= 10)
+        {
+            g_iPosTick[i] = 0;
+            float pos[3];
+            GetClientAbsOrigin(i, pos);
+            if (GetVectorDistance(pos, g_fPos[i]) > 100.0)
+            {
+                g_fLastAct[i] = now;
+                g_iCause[i] = 4;
+            }
+            g_fPos[i] = pos;
+        }
+
+        int reason = GetBlockReason(i, now);
+
+        if (reason == 0)
+        {
+            g_iPlayTotal[i]++;
+            g_iPlayProgress[i]++;
+
+            if (g_iPlayProgress[i] >= rewardSec)
+            {
+                g_iPlayProgress[i] = 0;
+                PrintToChat(i, "[QW] 你已累计有效游玩 %d 秒(奖励功能将在第三阶段启用)", rewardSec);
+            }
+        }
+
+        if (!g_bMapChanging && now >= g_fResumeAt)
+            AmmoSupportTick(i, now);
+
+        if (g_bDebug[i])
+        {
+            char rs[32], cs[16];
+            ReasonName(reason, rs, sizeof(rs));
+            CauseName(g_iCause[i], cs, sizeof(cs));
+            int idleSec = RoundToFloor(now - g_fLastAct[i]);
+            PrintHintText(i, "[QW 调试]\n状态: %s\n已无操作: %d 秒(超过 %d 秒停止计时)\n最近活动来源: %s\n本轮进度: %d / %d\n今日在线 %d 分,有效 %d 分",
+                rs, idleSec, RoundToFloor(g_cvIdle.FloatValue),
+                cs,
+                g_iPlayProgress[i], rewardSec,
+                g_iOnlineToday[i] / 60, g_iPlayTotal[i] / 60);
+        }
+    }
+    return Plugin_Continue;
+}
+
+int GetSupportAmount(const char[] cls)
+{
+    if (StrEqual(cls, "weapon_rifle_m60") || StrEqual(cls, "weapon_grenade_launcher"))
+        return 0;
+    if (StrEqual(cls, "weapon_pumpshotgun") || StrEqual(cls, "weapon_shotgun_chrome"))
+        return 16;
+    if (StrEqual(cls, "weapon_autoshotgun") || StrEqual(cls, "weapon_shotgun_spas"))
+        return 20;
+    if (StrEqual(cls, "weapon_sniper_awp"))
+        return 10;
+    if (StrEqual(cls, "weapon_hunting_rifle") || StrEqual(cls, "weapon_sniper_military") || StrEqual(cls, "weapon_sniper_scout"))
+        return 20;
+    if (StrContains(cls, "weapon_smg") == 0 || StrContains(cls, "weapon_rifle") == 0)
+        return 50;
+    return 0;
+}
+
+void AmmoSupportTick(int client, float now)
+{
+    if (!IsSurvivorAlive(client))
+    {
+        g_fZeroSince[client] = 0.0;
+        return;
+    }
+
+    int w = GetPlayerWeaponSlot(client, 0);
+    if (w <= MaxClients)
+    {
+        g_fZeroSince[client] = 0.0;
+        return;
+    }
+
+    char cls[40];
+    GetEdictClassname(w, cls, sizeof(cls));
+    int amt = GetSupportAmount(cls);
+    if (amt <= 0)
+    {
+        g_fZeroSince[client] = 0.0;
+        return;
+    }
+
+    int at = GetEntProp(w, Prop_Send, "m_iPrimaryAmmoType");
+    if (at < 0)
+        return;
+
+    int reserve = GetEntProp(client, Prop_Send, "m_iAmmo", _, at);
+    if (reserve > 0)
+    {
+        g_fZeroSince[client] = 0.0;
+        return;
+    }
+
+    if (g_iSupportUsed[client] >= SUPPORT_MAX)
+        return;
+
+    if (g_fZeroSince[client] == 0.0)
+    {
+        g_fZeroSince[client] = now;
+        PrintToChat(client, "[QW] 备弹已耗尽,%d 秒后自动补给 %d 发(本章剩余 %d 次)", RoundToFloor(SUPPORT_WAIT), amt, SUPPORT_MAX - g_iSupportUsed[client]);
+        return;
+    }
+
+    if (now - g_fZeroSince[client] >= SUPPORT_WAIT)
+    {
+        SetEntProp(client, Prop_Send, "m_iAmmo", amt, _, at);
+        g_iSupportUsed[client]++;
+        g_fZeroSince[client] = 0.0;
+        PrintToChat(client, "[QW] 弹药支援: +%d 发备弹(本章已用 %d/%d 次)", amt, g_iSupportUsed[client], SUPPORT_MAX);
+    }
+}
+
+bool SlotFree(int client, int idx)
+{
+    return GetPlayerWeaponSlot(client, g_ItemSlot[idx]) == -1;
+}
+
+bool GiveToHand(int client, int idx)
+{
+    char cls[40];
+    Format(cls, sizeof(cls), "weapon_%s", g_ItemKey[idx]);
+    int ent = GivePlayerItem(client, cls);
+    return ent > MaxClients;
+}
+
+void DropAt(int client, int idx)
+{
+    char cls[40];
+    Format(cls, sizeof(cls), "weapon_%s", g_ItemKey[idx]);
+    int ent = CreateEntityByName(cls);
+    if (ent <= 0)
+    {
+        LogError("[QW] 无法创建实体 %s", cls);
+        return;
+    }
+    float pos[3];
+    GetClientAbsOrigin(client, pos);
+    pos[2] += 20.0;
+    DispatchSpawn(ent);
+    TeleportEntity(ent, pos, NULL_VECTOR, NULL_VECTOR);
+    PrintToChat(client, "[QW] %s 已放在你的脚下", g_ItemName[idx]);
+}
+
+int TempTotal(int client)
+{
+    return (g_TmpIdx[client] != null) ? g_TmpIdx[client].Length : 0;
+}
+
+int TempCount(int client, int idx)
+{
+    if (g_TmpIdx[client] == null)
+        return 0;
+    int n = 0;
+    for (int i = 0; i < g_TmpIdx[client].Length; i++)
+    {
+        if (g_TmpIdx[client].Get(i) == idx)
+            n++;
+    }
+    return n;
+}
+
+int TempFindFirst(int client, int idx)
+{
+    if (g_TmpIdx[client] == null)
+        return -1;
+    for (int i = 0; i < g_TmpIdx[client].Length; i++)
+    {
+        if (g_TmpIdx[client].Get(i) == idx)
+            return i;
+    }
+    return -1;
+}
+
+bool TempAdd(int client, int idx)
+{
+    if (TempCount(client, idx) >= TEMP_CAP)
+        return false;
+    if (g_TmpIdx[client] == null)
+    {
+        g_TmpIdx[client] = new ArrayList();
+        g_TmpExp[client] = new ArrayList();
+    }
+    g_TmpIdx[client].Push(idx);
+    g_TmpExp[client].Push(GetTime() + TEMP_SEC);
+    return true;
+}
+
+void TempExpire(int client)
+{
+    if (g_TmpIdx[client] == null)
+        return;
+    int now = GetTime();
+    int removed = 0;
+    for (int i = g_TmpIdx[client].Length - 1; i >= 0; i--)
+    {
+        if (g_TmpExp[client].Get(i) <= now)
+        {
+            g_TmpIdx[client].Erase(i);
+            g_TmpExp[client].Erase(i);
+            removed++;
+        }
+    }
+    if (removed > 0)
+        PrintToChat(client, "[QW] 临时仓库中有 %d 件物品已过期并被清除", removed);
+}
+
+void RefillFromTemp(int client, int idx)
+{
+    int moved = 0;
+    while (g_Inv[client][idx] < g_ItemCap[idx])
+    {
+        int pos = TempFindFirst(client, idx);
+        if (pos < 0)
+            break;
+        g_TmpIdx[client].Erase(pos);
+        g_TmpExp[client].Erase(pos);
+        g_Inv[client][idx]++;
+        moved++;
+    }
+    if (moved > 0)
+    {
+        SaveItem(client, idx);
+        PrintToChat(client, "[QW] 临时仓库的 %s x%d 已自动补入仓库(%d/%d)", g_ItemName[idx], moved, g_Inv[client][idx], g_ItemCap[idx]);
+    }
+}
+
+void RefillAll(int client)
+{
+    if (TempTotal(client) == 0)
+        return;
+    for (int i = 0; i < ITEM_COUNT; i++)
+        RefillFromTemp(client, i);
+}
+
+void GrantItem(int client, int idx)
+{
+    if (!g_bLoaded[client])
+        return;
+
+    if (g_Inv[client][idx] < g_ItemCap[idx])
+    {
+        g_Inv[client][idx]++;
+        SaveItem(client, idx);
+        PrintToChat(client, "[QW] %s 已存入仓库(%d/%d)", g_ItemName[idx], g_Inv[client][idx], g_ItemCap[idx]);
+        return;
+    }
+
+    if (TempAdd(client, idx))
+    {
+        g_fPromptUntil[client] = GetEngineTime() + 60.0;
+        PrintToChat(client, "[QW] 仓库内的%s已满,%s 已放入临时仓库(%d/%d,%d 分钟后清除)",
+            g_CatName[g_ItemCat[idx]], g_ItemName[idx], TempCount(client, idx), TEMP_CAP, TEMP_SEC / 60);
+        PrintToChat(client, "[QW] 60 秒内在聊天框输入 1=现在使用  2=放在当前位置  3=随机赠送真人(处理最早的一件),或输入 !qw 打开临时仓库");
+        LogMessage("[QW] 临时仓库入库: %N %s (共 %d 件)", client, g_ItemKey[idx], TempTotal(client));
+        return;
+    }
+
+    PrintToChat(client, "[QW] 临时仓库的%s也已满(%d 个)", g_ItemName[idx], TEMP_CAP);
+    if (IsSurvivorAlive(client))
+        DropAt(client, idx);
+}
+
+bool ActUse(int client, int idx)
+{
+    if (!IsSurvivorAlive(client))
+    {
+        PrintToChat(client, "[QW] 只有存活的生还者可以取出物品");
+        return false;
+    }
+    if (!SlotFree(client, idx))
+    {
+        PrintCenterText(client, "物品栏已满");
+        return false;
+    }
+    if (!GiveToHand(client, idx))
+    {
+        PrintToChat(client, "[QW] 取出失败,物品仍保留");
+        return false;
+    }
+    PrintToChat(client, "[QW] 已取出 %s", g_ItemName[idx]);
+    return true;
+}
+
+bool ActDrop(int client, int idx)
+{
+    if (!IsSurvivorAlive(client))
+    {
+        PrintToChat(client, "[QW] 只有存活的生还者可以放置物品");
+        return false;
+    }
+    DropAt(client, idx);
+    return true;
+}
+
+bool ActGift(int client, int idx)
+{
+    if (!IsSurvivorAlive(client))
+    {
+        PrintToChat(client, "[QW] 只有存活的生还者可以赠送物品");
+        return false;
+    }
+
+    int cand[MAXPLAYERS + 1];
+    int n = 0;
+    for (int i = 1; i <= MaxClients; i++)
+    {
+        if (i != client && IsSurvivorAlive(i) && !IsFakeClient(i) && SlotFree(i, idx))
+            cand[n++] = i;
+    }
+
+    if (n == 0)
+    {
+        PrintToChat(client, "[QW] 没有可赠送的真人玩家,物品仍保留");
+        return false;
+    }
+
+    int target = cand[GetRandomInt(0, n - 1)];
+    if (!GiveToHand(target, idx))
+    {
+        PrintToChat(client, "[QW] 赠送失败,物品仍保留");
+        return false;
+    }
+    PrintToChat(client, "[QW] 你把 %s 赠送给了 %N", g_ItemName[idx], target);
+    PrintToChat(target, "[QW] %N 赠送了你 %s", client, g_ItemName[idx]);
+    LogMessage("[QW] 赠送: %N -> %N %s", client, target, g_ItemKey[idx]);
+    return true;
+}
+
+bool ActStore(int client, int idx)
+{
+    if (g_Inv[client][idx] >= g_ItemCap[idx])
+    {
+        PrintToChat(client, "[QW] 仓库内的%s仍然是满的", g_CatName[g_ItemCat[idx]]);
+        return false;
+    }
+    g_Inv[client][idx]++;
+    SaveItem(client, idx);
+    PrintToChat(client, "[QW] %s 已转入仓库(%d/%d)", g_ItemName[idx], g_Inv[client][idx], g_ItemCap[idx]);
+    return true;
+}
+
+bool DoAct(int client, int idx, int choice)
+{
+    if (choice != 3)
+        g_iGiftIdx[client] = 0;
+
+    switch (choice)
+    {
+        case 1: return ActUse(client, idx);
+        case 2: return ActDrop(client, idx);
+        case 3:
+        {
+            float now = GetEngineTime();
+            if (g_iGiftIdx[client] == idx + 1 && now <= g_fGiftUntil[client])
+            {
+                g_iGiftIdx[client] = 0;
+                return ActGift(client, idx);
+            }
+            g_iGiftIdx[client] = idx + 1;
+            g_fGiftUntil[client] = now + 10.0;
+            PrintToChat(client, "[QW] 将把 %s 随机赠送给一名真人玩家。10 秒内再选一次「赠送」确认,选其他则取消", g_ItemName[idx]);
+            return false;
+        }
+        case 4: return ActStore(client, idx);
+    }
+    return false;
+}
+
+bool ResolveTempPos(int client, int pos, int choice, const char[] src)
+{
+    if (g_TmpIdx[client] == null || pos < 0 || pos >= g_TmpIdx[client].Length)
+        return false;
+
+    int idx = g_TmpIdx[client].Get(pos);
+    if (!DoAct(client, idx, choice))
+        return false;
+
+    g_TmpIdx[client].Erase(pos);
+    g_TmpExp[client].Erase(pos);
+    LogMessage("[QW] 临时仓库处理: %N %s 选项=%d 来源=%s", client, g_ItemKey[idx], choice, src);
+    return true;
+}
+
+public Action Cmd_Say(int client, const char[] command, int argc)
+{
+    if (client < 1 || client > MaxClients)
+        return Plugin_Continue;
+    if (TempTotal(client) == 0 || GetEngineTime() > g_fPromptUntil[client])
+        return Plugin_Continue;
+
+    char t[8];
+    GetCmdArgString(t, sizeof(t));
+    StripQuotes(t);
+    TrimString(t);
+
+    if (StrEqual(t, "1") || StrEqual(t, "2") || StrEqual(t, "3"))
+    {
+        ResolveTempPos(client, 0, StringToInt(t), "聊天");
+        return Plugin_Handled;
+    }
+    return Plugin_Continue;
+}
+
+bool WithdrawItem(int client, int idx)
+{
+    if (g_Inv[client][idx] <= 0)
+        return false;
+
+    if (!ActUse(client, idx))
+        return false;
+
+    g_Inv[client][idx]--;
+    SaveItem(client, idx);
+    RefillFromTemp(client, idx);
+    PrintToChat(client, "[QW] 仓库剩余 %s %d 个", g_ItemName[idx], g_Inv[client][idx]);
+    return true;
+}
+
+public Action Cmd_Menu(int client, int args)
+{
+    if (client < 1)
+        return Plugin_Handled;
+    if (!g_bLoaded[client])
+    {
+        PrintToChat(client, "[QW] 存档尚未加载,请稍后再试");
+        return Plugin_Handled;
+    }
+    ShowMain(client);
+    return Plugin_Handled;
+}
+
+void ShowMain(int client)
+{
+    TempExpire(client);
+
+    char tlabel[40];
+    Format(tlabel, sizeof(tlabel), "临时仓库(%d)", TempTotal(client));
+
+    Menu m = new Menu(MainHandler);
+    m.SetTitle("末世生存站\nWT: %d    等级: %d", g_iPoints[client], g_iLevel[client]);
+    m.AddItem("wh", "仓库");
+    m.AddItem("temp", tlabel);
+    m.AddItem("free", "免费物资");
+    m.AddItem("shop", "商店(尚未开放)", ITEMDRAW_DISABLED);
+    m.AddItem("daily", "福利导航(尚未开放)", ITEMDRAW_DISABLED);
+    m.Display(client, 60);
+}
+
+public int MainHandler(Menu menu, MenuAction action, int param1, int param2)
+{
+    if (action == MenuAction_Select)
+    {
+        char info[16];
+        menu.GetItem(param2, info, sizeof(info));
+        if (StrEqual(info, "wh"))
+            ShowWarehouse(param1);
+        else if (StrEqual(info, "temp"))
+            ShowTemp(param1);
+        else if (StrEqual(info, "free"))
+            ShowFree(param1);
+    }
+    else if (action == MenuAction_End)
+        delete menu;
+    return 0;
+}
+
+void ShowWarehouse(int client)
+{
+    Menu m = new Menu(WarehouseHandler);
+    m.SetTitle("仓库\nWT: %d", g_iPoints[client]);
+    m.AddItem("0", "常用物品");
+    m.AddItem("1", "特殊物品");
+    m.ExitBackButton = true;
+    m.Display(client, 60);
+}
+
+public int WarehouseHandler(Menu menu, MenuAction action, int param1, int param2)
+{
+    if (action == MenuAction_Select)
+    {
+        char info[8];
+        menu.GetItem(param2, info, sizeof(info));
+        g_iMenuCat[param1] = StringToInt(info);
+        ShowSubMenu(param1);
+    }
+    else if (action == MenuAction_Cancel && param2 == MenuCancel_ExitBack)
+        ShowMain(param1);
+    else if (action == MenuAction_End)
+        delete menu;
+    return 0;
+}
+
+void ShowSubMenu(int client)
+{
+    int cat = g_iMenuCat[client];
+    Menu m = new Menu(SubHandler);
+    m.SetTitle("仓库 - %s", g_CatName[cat]);
+    for (int s = 0; s < 5; s++)
+    {
+        if (g_SubCat[s] != cat)
+            continue;
+        int total = 0;
+        for (int i = 0; i < ITEM_COUNT; i++)
+        {
+            if (g_ItemSub[i] == s)
+                total += g_Inv[client][i];
+        }
+        char info[8], label[40];
+        IntToString(s, info, sizeof(info));
+        Format(label, sizeof(label), "%s(%d 件)", g_SubName[s], total);
+        m.AddItem(info, label);
+    }
+    m.ExitBackButton = true;
+    m.Display(client, 60);
+}
+
+public int SubHandler(Menu menu, MenuAction action, int param1, int param2)
+{
+    if (action == MenuAction_Select)
+    {
+        char info[8];
+        menu.GetItem(param2, info, sizeof(info));
+        g_iMenuSub[param1] = StringToInt(info);
+        ShowCat(param1);
+    }
+    else if (action == MenuAction_Cancel && param2 == MenuCancel_ExitBack)
+        ShowWarehouse(param1);
+    else if (action == MenuAction_End)
+        delete menu;
+    return 0;
+}
+
+void ShowCat(int client)
+{
+    int cat = g_iMenuCat[client];
+    int sub = g_iMenuSub[client];
+    Menu m = new Menu(CatHandler);
+    m.SetTitle("仓库 - %s·%s\n选择物品取出 1 个", g_CatName[cat], g_SubName[sub]);
+    for (int i = 0; i < ITEM_COUNT; i++)
+    {
+        if (g_ItemSub[i] != sub)
+            continue;
+        char label[48];
+        Format(label, sizeof(label), "%s  %d/%d", g_ItemName[i], g_Inv[client][i], g_ItemCap[i]);
+        m.AddItem(g_ItemKey[i], label, g_Inv[client][i] > 0 ? ITEMDRAW_DEFAULT : ITEMDRAW_DISABLED);
+    }
+    m.ExitBackButton = true;
+    m.Display(client, 60);
+}
+
+public int CatHandler(Menu menu, MenuAction action, int param1, int param2)
+{
+    if (action == MenuAction_Select)
+    {
+        char info[24];
+        menu.GetItem(param2, info, sizeof(info));
+        int idx = FindItem(info);
+        if (idx >= 0)
+            WithdrawItem(param1, idx);
+        ShowCat(param1);
+    }
+    else if (action == MenuAction_Cancel && param2 == MenuCancel_ExitBack)
+        ShowSubMenu(param1);
+    else if (action == MenuAction_End)
+        delete menu;
+    return 0;
+}
+
+void ShowTemp(int client)
+{
+    TempExpire(client);
+
+    Menu m = new Menu(TempHandler);
+    m.SetTitle("临时仓库\n每种最多 %d 个,%d 分钟后清除", TEMP_CAP, TEMP_SEC / 60);
+
+    int shown = 0;
+    int now = GetTime();
+    for (int i = 0; i < ITEM_COUNT; i++)
+    {
+        int c = TempCount(client, i);
+        if (c <= 0)
+            continue;
+        int pos = TempFindFirst(client, i);
+        int left = g_TmpExp[client].Get(pos) - now;
+        if (left < 0)
+            left = 0;
+        char label[64];
+        Format(label, sizeof(label), "%s x%d(最早 %d:%02d 后清除)", g_ItemName[i], c, left / 60, left % 60);
+        m.AddItem(g_ItemKey[i], label);
+        shown++;
+    }
+    if (shown == 0)
+        m.AddItem("none", "临时仓库是空的", ITEMDRAW_DISABLED);
+
+    m.ExitBackButton = true;
+    m.Display(client, 60);
+}
+
+public int TempHandler(Menu menu, MenuAction action, int param1, int param2)
+{
+    if (action == MenuAction_Select)
+    {
+        char info[24];
+        menu.GetItem(param2, info, sizeof(info));
+        int idx = FindItem(info);
+        if (idx >= 0)
+        {
+            g_iTempSel[param1] = idx;
+            ShowTempAct(param1);
+        }
+    }
+    else if (action == MenuAction_Cancel && param2 == MenuCancel_ExitBack)
+        ShowMain(param1);
+    else if (action == MenuAction_End)
+        delete menu;
+    return 0;
+}
+
+void ShowTempAct(int client)
+{
+    int idx = g_iTempSel[client];
+    int c = TempCount(client, idx);
+    if (c <= 0)
+    {
+        ShowTemp(client);
+        return;
+    }
+
+    Menu m = new Menu(TempActHandler);
+    m.SetTitle("临时仓库 - %s x%d\n处理最早的一件", g_ItemName[idx], c);
+    m.AddItem("1", "取出到手上");
+    m.AddItem("2", "放在当前位置");
+    m.AddItem("3", "随机赠送真人");
+    m.AddItem("4", "转入仓库", g_Inv[client][idx] < g_ItemCap[idx] ? ITEMDRAW_DEFAULT : ITEMDRAW_DISABLED);
+    m.ExitBackButton = true;
+    m.Display(client, 60);
+}
+
+public int TempActHandler(Menu menu, MenuAction action, int param1, int param2)
+{
+    if (action == MenuAction_Select)
+    {
+        char info[8];
+        menu.GetItem(param2, info, sizeof(info));
+        int choice = StringToInt(info);
+        int pos = TempFindFirst(param1, g_iTempSel[param1]);
+        if (pos >= 0)
+            ResolveTempPos(param1, pos, choice, "菜单");
+        ShowTempAct(param1);
+    }
+    else if (action == MenuAction_Cancel && param2 == MenuCancel_ExitBack)
+        ShowTemp(param1);
+    else if (action == MenuAction_End)
+        delete menu;
+    return 0;
+}
+
+bool MeleeAvailable(const char[] name)
+{
+    int tbl = FindStringTable("MeleeWeapons");
+    if (tbl == INVALID_STRING_TABLE)
+        return false;
+    return FindStringIndex(tbl, name) != INVALID_STRING_INDEX;
+}
+
+void SecondaryName(int w, char[] buf, int len)
+{
+    char cls[40];
+    GetEdictClassname(w, cls, sizeof(cls));
+    if (StrEqual(cls, "weapon_pistol"))
+    {
+        if (GetEntProp(w, Prop_Send, "m_hasDualWeapons") > 0)
+            strcopy(buf, len, "双持手枪");
+        else
+            strcopy(buf, len, "手枪");
+    }
+    else if (StrEqual(cls, "weapon_pistol_magnum"))
+        strcopy(buf, len, "马格南");
+    else if (StrEqual(cls, "weapon_melee") || StrEqual(cls, "weapon_chainsaw"))
+        strcopy(buf, len, "近战武器");
+    else
+        strcopy(buf, len, cls);
+}
+
+void RemoveSecondary(int client)
+{
+    int w = GetPlayerWeaponSlot(client, 1);
+    if (w > MaxClients)
+    {
+        RemovePlayerItem(client, w);
+        AcceptEntityInput(w, "Kill");
+    }
+}
+
+bool GiveSecondary(int client, int kind)
+{
+    if (kind == 0)
+    {
+        if (GivePlayerItem(client, "weapon_pistol") > MaxClients)
+        {
+            PrintToChat(client, "[QW] 已领取手枪");
+            return true;
+        }
+        PrintToChat(client, "[QW] 领取失败");
+        return false;
+    }
+
+    int old = EntRefToEntIndex(g_iCrowbarRef[client]);
+    if (old > MaxClients && IsValidEntity(old))
+    {
+        if (GetEntPropEnt(old, Prop_Send, "m_hOwner") == client)
+            RemovePlayerItem(client, old);
+        AcceptEntityInput(old, "Kill");
+    }
+
+    int ent = CreateEntityByName("weapon_melee");
+    if (ent <= MaxClients)
+    {
+        PrintToChat(client, "[QW] 撬棍创建失败");
+        return false;
+    }
+    DispatchKeyValue(ent, "melee_script_name", "crowbar");
+    DispatchSpawn(ent);
+    EquipPlayerWeapon(client, ent);
+    g_iCrowbarRef[client] = EntIndexToEntRef(ent);
+    PrintToChat(client, "[QW] 已领取撬棍");
+    return true;
+}
+
+void ClaimSecondary(int client, int kind)
+{
+    if (!IsSurvivorAlive(client))
+    {
+        PrintToChat(client, "[QW] 只有存活的生还者可以领取");
+        ShowFree(client);
+        return;
+    }
+
+    if (kind == 1)
+    {
+        if (!MeleeAvailable("crowbar"))
+        {
+            PrintToChat(client, "[QW] 当前地图没有加载撬棍,暂时无法领取");
+            ShowFree(client);
+            return;
+        }
+        int old = EntRefToEntIndex(g_iCrowbarRef[client]);
+        if (old > MaxClients && IsValidEntity(old) && GetEntPropEnt(old, Prop_Send, "m_hOwner") == client)
+        {
+            PrintToChat(client, "[QW] 你已经有一把撬棍了");
+            ShowFree(client);
+            return;
+        }
+    }
+
+    int w = GetPlayerWeaponSlot(client, 1);
+    if (w > MaxClients)
+    {
+        g_iFreeKind[client] = kind;
+        ShowReplace(client, w);
+        return;
+    }
+
+    GiveSecondary(client, kind);
+    ShowFree(client);
+}
+
+void ShowReplace(int client, int w)
+{
+    char cur[24], cls[40];
+    SecondaryName(w, cur, sizeof(cur));
+    GetEdictClassname(w, cls, sizeof(cls));
+    int kind = g_iFreeKind[client];
+
+    Menu m = new Menu(ReplaceHandler);
+    m.SetTitle("副武器栏已有「%s」\n要怎么处理?", cur);
+    if (kind == 0)
+        m.AddItem("replace", "替换为手枪(原武器会消失)");
+    else
+        m.AddItem("replace", "替换为撬棍(原武器会消失)");
+    if (kind == 0 && StrEqual(cls, "weapon_pistol") && GetEntProp(w, Prop_Send, "m_hasDualWeapons") == 0)
+        m.AddItem("dual", "再领一把,变成双持手枪");
+    m.AddItem("cancel", "取消");
+    m.Display(client, 30);
+}
+
+public int ReplaceHandler(Menu menu, MenuAction action, int param1, int param2)
+{
+    if (action == MenuAction_Select)
+    {
+        char info[16];
+        menu.GetItem(param2, info, sizeof(info));
+
+        if (!IsSurvivorAlive(param1))
+        {
+            PrintToChat(param1, "[QW] 只有存活的生还者可以领取");
+        }
+        else if (StrEqual(info, "replace"))
+        {
+            RemoveSecondary(param1);
+            GiveSecondary(param1, g_iFreeKind[param1]);
+        }
+        else if (StrEqual(info, "dual"))
+        {
+            int w = GetPlayerWeaponSlot(param1, 1);
+            char cls[40];
+            if (w > MaxClients)
+                GetEdictClassname(w, cls, sizeof(cls));
+            else
+                cls[0] = '\0';
+
+            if (StrEqual(cls, "weapon_pistol") && GivePlayerItem(param1, "weapon_pistol") > MaxClients)
+                PrintToChat(param1, "[QW] 已领取第二把手枪");
+            else
+                PrintToChat(param1, "[QW] 无法双持,请选择替换");
+        }
+        ShowFree(param1);
+    }
+    else if (action == MenuAction_End)
+        delete menu;
+    return 0;
+}
+
+void ShowFree(int client)
+{
+    Menu m = new Menu(FreeHandler);
+    m.SetTitle("免费物资\n手枪与近战共用副武器栏");
+    m.AddItem("pistol", "手枪(免费)");
+    m.AddItem("crowbar", "撬棍(免费,同时只能有一把)");
+    m.ExitBackButton = true;
+    m.Display(client, 60);
+}
+
+public int FreeHandler(Menu menu, MenuAction action, int param1, int param2)
+{
+    if (action == MenuAction_Select)
+    {
+        char info[16];
+        menu.GetItem(param2, info, sizeof(info));
+        if (StrEqual(info, "pistol"))
+            ClaimSecondary(param1, 0);
+        else if (StrEqual(info, "crowbar"))
+            ClaimSecondary(param1, 1);
+    }
+    else if (action == MenuAction_Cancel && param2 == MenuCancel_ExitBack)
+        ShowMain(param1);
+    else if (action == MenuAction_End)
+        delete menu;
+    return 0;
+}
+
+public Action Cmd_Items(int client, int args)
+{
+    for (int i = 0; i < ITEM_COUNT; i++)
+        ReplyToCommand(client, "[QW] %s = %s(%s·%s,上限 %d)", g_ItemKey[i], g_ItemName[i], g_CatName[g_ItemCat[i]], g_SubName[g_ItemSub[i]], g_ItemCap[i]);
+    return Plugin_Handled;
+}
+
+public Action Cmd_GiveItem(int client, int args)
+{
+    if (args < 2)
+    {
+        ReplyToCommand(client, "用法: !qwgive <玩家|@me|@all> <物品代号> [数量],代号见 !qwitems");
+        return Plugin_Handled;
+    }
+
+    char pat[64], key[24], cnt[8];
+    GetCmdArg(1, pat, sizeof(pat));
+    GetCmdArg(2, key, sizeof(key));
+
+    int n = 1;
+    if (args >= 3)
+    {
+        GetCmdArg(3, cnt, sizeof(cnt));
+        n = StringToInt(cnt);
+        if (n < 1) n = 1;
+        if (n > 30) n = 30;
+    }
+
+    int idx = FindItem(key);
+    if (idx < 0)
+    {
+        ReplyToCommand(client, "未知物品代号,输入 !qwitems 查看");
+        return Plugin_Handled;
+    }
+
+    int list[MAXPLAYERS];
+    char tname[MAX_TARGET_LENGTH];
+    bool ml;
+    int count = ProcessTargetString(pat, client, list, MAXPLAYERS, COMMAND_FILTER_NO_BOTS, tname, sizeof(tname), ml);
+    if (count <= 0)
+    {
+        ReplyToTargetError(client, count);
+        return Plugin_Handled;
+    }
+
+    for (int i = 0; i < count; i++)
+    {
+        for (int j = 0; j < n; j++)
+            GrantItem(list[i], idx);
+    }
+    ReplyToCommand(client, "[QW] 已向 %d 名玩家发放 %s x%d", count, g_ItemName[idx], n);
+    return Plugin_Handled;
+}
+
+public Action Cmd_GiveWT(int client, int args)
+{
+    if (args < 2)
+    {
+        ReplyToCommand(client, "用法: !qwwt <玩家|@me|@all> <数量>");
+        return Plugin_Handled;
+    }
+
+    char pat[64], num[16];
+    GetCmdArg(1, pat, sizeof(pat));
+    GetCmdArg(2, num, sizeof(num));
+    int amount = StringToInt(num);
+
+    int list[MAXPLAYERS];
+    char tname[MAX_TARGET_LENGTH];
+    bool ml;
+    int count = ProcessTargetString(pat, client, list, MAXPLAYERS, COMMAND_FILTER_NO_BOTS, tname, sizeof(tname), ml);
+    if (count <= 0)
+    {
+        ReplyToTargetError(client, count);
+        return Plugin_Handled;
+    }
+
+    for (int i = 0; i < count; i++)
+    {
+        AddWT(list[i], amount);
+        PrintToChat(list[i], "[QW] WT %s%d,当前 %d", amount >= 0 ? "+" : "", amount, g_iPoints[list[i]]);
+    }
+    return Plugin_Handled;
+}
+
+public Action Cmd_Debug(int client, int args)
+{
+    if (client < 1)
+        return Plugin_Handled;
+    g_bDebug[client] = !g_bDebug[client];
+    PrintToChat(client, "[QW] 调试面板: %s", g_bDebug[client] ? "开启" : "关闭");
+    return Plugin_Handled;
+}
+
+public Action Cmd_Me(int client, int args)
+{
+    if (client < 1)
+        return Plugin_Handled;
+
+    if (!g_bLoaded[client])
+    {
+        PrintToChat(client, "[QW] 存档尚未加载,可能是 SteamID 无效,请联系管理员");
+        return Plugin_Handled;
+    }
+
+    int idle = RoundToFloor(GetEngineTime() - g_fLastAct[client]);
+    PrintToChat(client, "[QW] SteamID: %s", g_sSteam[client]);
+    PrintToChat(client, "[QW] WT: %d  等级: %d", g_iPoints[client], g_iLevel[client]);
+    PrintToChat(client, "[QW] 累计有效游玩: %d 分钟,本轮进度 %d/%d 秒", g_iPlayTotal[client] / 60, g_iPlayProgress[client], g_cvReward.IntValue);
+    PrintToChat(client, "[QW] 今日在线: %d 分钟,已无操作 %d 秒", g_iOnlineToday[client] / 60, idle);
+    return Plugin_Handled;
+}
+
+public Action Cmd_Test(int client, int args)
+{
+    for (int i = 1; i <= MaxClients; i++)
+    {
+        if (!IsClientInGame(i) || IsFakeClient(i))
+            continue;
+
+        char id[24], idv[24];
+        bool ok = GetClientAuthId(i, AuthId_SteamID64, id, sizeof(id), false);
+        bool valid = GetClientAuthId(i, AuthId_SteamID64, idv, sizeof(idv), true);
+        ReplyToCommand(client, "[QW] %N | ID: %s | Steam 验证: %s | 存档: %s",
+            i, ok ? id : "无法获取", valid ? "通过" : "未通过", g_bLoaded[i] ? "已加载" : "未加载");
+    }
+    return Plugin_Handled;
+}
